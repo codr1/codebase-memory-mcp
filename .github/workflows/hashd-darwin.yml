@@ -1,0 +1,91 @@
+# hashd mirror build: the two macOS binaries hashd pins, built from this branch
+# (an upstream tag plus hashd's patches) with upstream's own recipe -- the
+# build, candidate and packaging steps of _build.yml's darwin legs, with the
+# stripped candidate packaged as upstream's releases do. Before attesting, each
+# archive's binary must answer inside a Seatbelt profile shaped like hashd's
+# stage fence (scripts/hashd/fence-smoke-darwin.sh), and upstream's unpatched
+# release of the same tag must be refused there, so the smoke is known to catch
+# the bug. Runs on every push to a hashd/<upstream tag> branch; the binary
+# reports that tag as its version. Publishing is a separate, manual step.
+name: hashd macOS
+
+on:
+  push:
+    branches:
+      - 'hashd/v*'
+
+permissions:
+  contents: read
+  id-token: write
+  attestations: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-15
+          - arch: amd64
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "22"
+
+      - name: Build release binary with UI
+        run: scripts/build.sh --with-ui --version "${GITHUB_REF_NAME#hashd/}" CC=cc CXX=c++
+
+      - name: Derive candidates and package the stripped one
+        run: |
+          export VERSION="${GITHUB_REF_NAME#hashd/}"
+          target="darwin-${{ matrix.arch }}"
+          scripts/ci/prepare-release-candidates.sh \
+            darwin "${{ matrix.arch }}" \
+            --binary build/c/codebase-memory-mcp \
+            --out-dir release-candidates
+          scripts/gen-third-party-notices.sh "release-candidates/$target/THIRD_PARTY_NOTICES.md"
+          selected="release-candidates/$target/stripped/codebase-memory-mcp"
+          selected_sha="$(shasum -a 256 "$selected" | cut -d' ' -f1)"
+          scripts/package-release.sh darwin "${{ matrix.arch }}" \
+            --selected-binary "$selected" \
+            --expected-sha256 "$selected_sha" \
+            --third-party-notices "release-candidates/$target/THIRD_PARTY_NOTICES.md" \
+            --out-dir release-containers
+          "$selected" --version
+          (cd release-containers && shasum -a 256 "codebase-memory-mcp-$target.tar.gz" | tee "codebase-memory-mcp-$target.tar.gz.sha256")
+
+      - name: The archived binary answers inside a hashd stage fence
+        run: |
+          mkdir -p smoke/patched
+          tar -xzf "release-containers/codebase-memory-mcp-darwin-${{ matrix.arch }}.tar.gz" -C smoke/patched
+          smoke/patched/codebase-memory-mcp --version
+          shasum -a 256 smoke/patched/codebase-memory-mcp
+          scripts/hashd/fence-smoke-darwin.sh smoke/patched/codebase-memory-mcp
+
+      - name: Upstream's unpatched release is refused in the same fence
+        run: |
+          tag="${GITHUB_REF_NAME#hashd/}"
+          mkdir -p smoke/upstream
+          curl -fsSL --retry 3 -o smoke/upstream.tar.gz \
+            "https://github.com/DeusData/codebase-memory-mcp/releases/download/$tag/codebase-memory-mcp-darwin-${{ matrix.arch }}.tar.gz"
+          tar -xzf smoke/upstream.tar.gz -C smoke/upstream
+          scripts/hashd/fence-smoke-darwin.sh smoke/upstream/codebase-memory-mcp --expect-refusal
+
+      - name: Attest archive provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: release-containers/codebase-memory-mcp-darwin-${{ matrix.arch }}.tar.gz
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: hashd-darwin-${{ matrix.arch }}
+          path: |
+            release-containers/codebase-memory-mcp-darwin-${{ matrix.arch }}.tar.gz
+            release-containers/codebase-memory-mcp-darwin-${{ matrix.arch }}.tar.gz.sha256
+          if-no-files-found: error
