@@ -1138,13 +1138,18 @@ bool cbm_mkdir_p_ex(const char *path, int mode, unsigned int policy) {
     }
 
     int flags = O_RDONLY;
-#ifdef O_PATH
+#if defined(O_PATH)
     /* hashd patch: this walk only steps through directories and creates the
-     * missing ones, so it holds each by an O_PATH handle (openat, mkdirat and
-     * fstat all accept one). A caller confined by Landlock can then walk
-     * ancestors it is not allowed to list; an O_RDONLY directory open needs
-     * the read-directory right on "/" and on every ancestor. */
+     * missing ones, so it holds each by a handle that grants no read of the
+     * listing (openat, mkdirat and fstat all accept one): O_PATH where the
+     * system has it (Linux), else O_SEARCH (macOS, FreeBSD). A confined caller
+     * can then walk ancestors it is not allowed to list; an O_RDONLY directory
+     * open needs the right to read "/" and every ancestor, which Landlock
+     * (read-directory) and a macOS Seatbelt profile (file-read-data) can
+     * withhold. */
     flags = O_PATH;
+#elif defined(O_SEARCH)
+    flags = O_SEARCH;
 #endif
 #ifdef O_DIRECTORY
     flags |= O_DIRECTORY;

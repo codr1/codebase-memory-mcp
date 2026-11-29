@@ -2001,26 +2001,37 @@ static bool posix_directory_transition_secure(int parent_fd, int child_fd, const
     return true;
 }
 
-/* hashd patch: where the system has O_PATH, the walk holds each directory by
- * an O_PATH handle. Every check below reads the handle (fstat, fstatfs), so
- * the ownership, mode and symlink rules are unchanged, and a caller confined
- * by Landlock may validate ancestors it is not allowed to list: an O_RDONLY
- * directory open needs the read-directory right on "/" and on every ancestor,
- * an O_PATH open needs none. A handle that is chmod'ed or handed to the caller
- * is first reopened through itself, which cannot name another directory. */
+/* hashd patch: the walk holds each directory by a handle that grants no read
+ * of its listing: O_PATH where the system has it (Linux), else O_SEARCH (macOS,
+ * FreeBSD), a directory opened for search only. Every check below reads the
+ * handle (fstat, fstatfs, the extended ACL), so the ownership, mode, ACL and
+ * symlink rules are unchanged, and a confined caller may validate ancestors it
+ * is not allowed to list: an O_RDONLY directory open needs the right to read
+ * "/" and every ancestor, which Landlock (read-directory) and a macOS Seatbelt
+ * profile (file-read-data) can withhold. A handle that is chmod'ed or handed
+ * to the caller is first reopened through itself, which cannot name another
+ * directory. */
 #if defined(__linux__) && !defined(O_PATH)
 #error "O_PATH is not visible; the hashd private-directory walk patch needs it on Linux"
 #endif
-#ifdef O_PATH
+#if defined(__APPLE__) && !defined(O_PATH) && !defined(O_SEARCH)
+#error "O_SEARCH is not visible; the hashd private-directory walk patch needs it on macOS"
+#endif
+#if defined(O_PATH)
 #define PRIVATE_DIRECTORY_WALK_OPEN (O_PATH | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
+#define PRIVATE_DIRECTORY_WALK_REOPENS 1
+#elif defined(O_SEARCH)
+#define PRIVATE_DIRECTORY_WALK_OPEN (O_SEARCH | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
+#define PRIVATE_DIRECTORY_WALK_REOPENS 1
 #else
 #define PRIVATE_DIRECTORY_WALK_OPEN (O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
+#define PRIVATE_DIRECTORY_WALK_REOPENS 0
 #endif
 
 /* Replace a walk handle with an ordinary directory descriptor for the same
  * directory. False leaves *directory_fd as it was. */
 static bool private_directory_walk_reopen(int *directory_fd) {
-#ifdef O_PATH
+#if PRIVATE_DIRECTORY_WALK_REOPENS
     int opened = openat(*directory_fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
     if (opened < 0 || !fd_set_cloexec(opened)) {
         if (opened >= 0) {
